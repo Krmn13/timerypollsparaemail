@@ -1,0 +1,14 @@
+{
+  "name": "timerstudio-pro-server",
+  "version": "2.2.0",
+  "description": "Servidor GIF en tiempo real para TimerStudio Pro (14 estilos)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^0.1.52",
+    "express": "^4.19.2",
+    "gif-encoder-2": "^1.0.5"
+  }
+}
