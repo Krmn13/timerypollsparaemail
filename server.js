@@ -137,6 +137,92 @@ function escapeHtml(str) {
 // -------------------------------------------------------------------------
 // 3. CAPA DE DATOS PARA ENCUESTAS (SUPABASE REST API + FALLBACK EN MEMORIA)
 // -------------------------------------------------------------------------
+async function savePollVote(pollId, voterId, optionIndex) {
+  if (SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/poll_votes?on_conflict=poll_id,voter_id`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify({
+          poll_id: pollId,
+          voter_id: voterId,
+          option_index: optionIndex,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      if (res.ok) return;
+      console.error('Error guardando voto en Supabase:', res.status, await res.text());
+    } catch (err) {
+      console.error('Fallo de red con Supabase (savePollVote):', err.message);
+    }
+  }
+
+  // Fallback en memoria si Supabase no está configurado o falla
+  if (!memoryVotes.has(pollId)) {
+    memoryVotes.set(pollId, new Map());
+  }
+  memoryVotes.get(pollId).set(voterId, optionIndex);
+}
+
+async function getPollCounts(pollId) {
+  const counts = {};
+  let total = 0;
+
+  if (SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const url = `${SUPABASE_URL}/rest/v1/poll_votes?poll_id=eq.${encodeURIComponent(pollId)}&select=option_index`;
+      const res = await fetch(url, {
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+        },
+      });
+      if (res.ok) {
+        const rows = await res.json();
+        if (Array.isArray(rows)) {
+          rows.forEach((row) => {
+            const idx = Number(row.option_index);
+            if (!Number.isNaN(idx)) {
+              counts[idx] = (counts[idx] || 0) + 1;
+              total += 1;
+            }
+          });
+          return { counts, total };
+        }
+      } else {
+        console.error('Error leyendo votos en Supabase:', res.status, await res.text());
+      }
+    } catch (err) {
+      console.error('Fallo de red con Supabase (getPollCounts):', err.message);
+    }
+  }
+
+  // Fallback en memoria
+  const pollMap = memoryVotes.get(pollId);
+  if (pollMap) {
+    for (const optIdx of pollMap.values()) {
+      counts[optIdx] = (counts[optIdx] || 0) + 1;
+      total += 1;
+    }
+  }
+  return { counts, total };
+}
+
+// -------------------------------------------------------------------------
+// 4. RUTA DE ESTADO (HEALTH CHECK)
+// -------------------------------------------------------------------------
+app.get('/', (req, res) => {
+  res.send(
+    `TimerStudio Server activo. Inter: ${loadedFonts.Inter ? 'OK' : 'fallback'} | Caveat: ${loadedFonts.Caveat ? 'OK' : 'fallback'} | Supabase: ${SUPABASE_URL && SUPABASE_KEY ? 'conectado' : 'memoria'}`
+  );
+});
+
+// -------------------------------------------------------------------------
 // 5. RUTA DE ENCUESTAS: REGISTRAR VOTO (/poll/vote) + RESULTADOS EN VIVO
 // -------------------------------------------------------------------------
 app.get('/poll/vote', async (req, res) => {
