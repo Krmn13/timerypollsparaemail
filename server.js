@@ -29,6 +29,8 @@ const SUPABASE_KEY = process.env.SUPABASE_KEY || '';
 
 // Respaldo en memoria si aún no has añadido las claves de Supabase en Render
 const memoryVotes = new Map();
+// Caché ligera de etiquetas/colores vistos en /poll/image (respaldo para enlaces antiguos)
+const pollMetaCache = new Map();
 
 // -------------------------------------------------------------------------
 // 1. CARGA AUTOMÁTICA DE FUENTES (Inter + Caveat desde Google Fonts)
@@ -123,89 +125,19 @@ function setNoCacheHeaders(res, contentType) {
   res.setHeader('Expires', '0');
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // -------------------------------------------------------------------------
 // 3. CAPA DE DATOS PARA ENCUESTAS (SUPABASE REST API + FALLBACK EN MEMORIA)
 // -------------------------------------------------------------------------
-async function savePollVote(pollId, voterId, optionIndex) {
-  if (SUPABASE_URL && SUPABASE_KEY) {
-    try {
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/poll_votes?on_conflict=poll_id,voter_id`, {
-        method: 'POST',
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
-          Prefer: 'resolution=merge-duplicates'
-        },
-        body: JSON.stringify({
-          poll_id: pollId,
-          voter_id: voterId,
-          option_index: optionIndex,
-          updated_at: new Date().toISOString()
-        })
-      });
-      if (res.ok) return true;
-      console.error('Supabase upsert error:', res.status, await res.text());
-    } catch (err) {
-      console.error('Error conectando con Supabase:', err.message);
-    }
-  }
-
-  // Respaldo en memoria
-  if (!memoryVotes.has(pollId)) memoryVotes.set(pollId, new Map());
-  memoryVotes.get(pollId).set(voterId, optionIndex);
-  return true;
-}
-
-async function getPollCounts(pollId) {
-  const counts = {};
-  let total = 0;
-
-  if (SUPABASE_URL && SUPABASE_KEY) {
-    try {
-      const url = `${SUPABASE_URL}/rest/v1/poll_votes?poll_id=eq.${encodeURIComponent(pollId)}&select=option_index`;
-      const res = await fetch(url, {
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`
-        }
-      });
-      if (res.ok) {
-        const rows = await res.json();
-        for (const row of rows) {
-          counts[row.option_index] = (counts[row.option_index] || 0) + 1;
-          total++;
-        }
-        return { counts, total };
-      }
-    } catch (err) {
-      console.error('Error leyendo Supabase:', err.message);
-    }
-  }
-
-  // Respaldo en memoria
-  const pollMap = memoryVotes.get(pollId);
-  if (pollMap) {
-    for (const optIdx of pollMap.values()) {
-      counts[optIdx] = (counts[optIdx] || 0) + 1;
-      total++;
-    }
-  }
-  return { counts, total };
-}
-
-// -------------------------------------------------------------------------
-// 4. RUTA DE ESTADO
-// -------------------------------------------------------------------------
-app.get('/', async (req, res) => {
-  await fontsReady;
-  res.send(
-    `TimerStudio Server activo | Inter: ${loadedFonts.Inter ? 'OK' : 'fallback'} | Caveat: ${loadedFonts.Caveat ? 'OK' : 'fallback'} | Supabase: ${SUPABASE_URL && SUPABASE_KEY ? 'CONECTADO' : 'memoria temporal'}`
-  );
-});
-
-// -------------------------------------------------------------------------
-// 5. RUTA DE ENCUESTAS: REGISTRAR VOTO (/poll/vote)
+// 5. RUTA DE ENCUESTAS: REGISTRAR VOTO (/poll/vote) + RESULTADOS EN VIVO
 // -------------------------------------------------------------------------
 app.get('/poll/vote', async (req, res) => {
   const pollId = String(req.query.poll || 'default').slice(0, 64);
@@ -219,15 +151,57 @@ app.get('/poll/vote', async (req, res) => {
   }
 
   await savePollVote(pollId, uid, optIdx);
+  const { counts, total } = await getPollCounts(pollId);
+
+  // Leer metadatos desde la URL o desde la caché de /poll/image
+  const queryLabels = Array.isArray(req.query.l)
+    ? req.query.l
+    : (req.query.l ? [req.query.l] : []);
+  const queryColors = Array.isArray(req.query.c)
+    ? req.query.c
+    : (req.query.c ? [req.query.c] : []);
+  const question = String(req.query.q || '').trim().slice(0, 120);
+  const cached = pollMetaCache.get(pollId) || { labels: {}, colors: {}, total: 0 };
+
+  const countKeys = Object.keys(counts).map((k) => parseInt(k, 10)).filter((n) => !Number.isNaN(n));
+  const maxKey = countKeys.length ? Math.max(...countKeys) : 0;
+  const totalOpts = Math.max(2, Math.min(5, Math.max(queryLabels.length, queryColors.length, cached.total || 0, maxKey + 1, optIdx + 1)));
+
+  const brandFallbacks = ['#00B3B5', '#B32442', '#172536', '#009395', '#931D36'];
+
+  const resultsRowsHtml = Array.from({ length: totalOpts }, (_, idx) => {
+    const label = String(queryLabels[idx] || cached.labels[idx] || `Opción ${idx + 1}`).slice(0, 80);
+    const barColor = normalizeHex(queryColors[idx] || cached.colors[idx], brandFallbacks[idx % brandFallbacks.length]);
+    const votes = counts[idx] || 0;
+    const pct = total > 0 ? Math.round((votes / total) * 100) : 0;
+    const isChosen = idx === optIdx;
+
+    return `
+      <div class="result-row ${isChosen ? 'is-chosen' : ''}">
+        <div class="result-head">
+          <span class="result-label">
+            ${escapeHtml(label)}
+            ${isChosen ? '<span class="chosen-tag">Tu voto</span>' : ''}
+          </span>
+          <span class="result-pct">${pct}%</span>
+        </div>
+        <div class="bar-track">
+          <div class="bar-fill" style="width:${pct}%; background:${barColor};"></div>
+        </div>
+      </div>`;
+  }).join('');
+
+  const totalVotesText = total === 1 ? '1 voto registrado' : `${total} votos registrados`;
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.send(`<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>¡Voto registrado!</title>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -244,25 +218,94 @@ app.get('/poll/vote', async (req, res) => {
       background: #FFFFFF;
       border: 1px solid #E9E6E2;
       border-radius: 20px;
-      max-width: 420px;
+      max-width: 460px;
       width: 100%;
-      padding: 36px 28px;
+      padding: 32px 26px;
       text-align: center;
       box-shadow: 0 12px 30px rgba(23, 37, 54, 0.08);
     }
     .badge {
-      width: 64px;
-      height: 64px;
+      width: 56px;
+      height: 56px;
       border-radius: 50%;
       background: rgba(0, 179, 181, 0.14);
       color: #00B3B5;
       display: flex;
       align-items: center;
       justify-content: center;
-      margin: 0 auto 18px;
+      margin: 0 auto 14px;
     }
-    h1 { font-size: 22px; font-weight: 700; margin-bottom: 10px; color: #172536; }
-    p { font-size: 14px; line-height: 1.6; color: #475569; margin-bottom: 24px; }
+    h1 { font-size: 21px; font-weight: 700; margin-bottom: 6px; color: #172536; }
+    .subtitle { font-size: 13.5px; line-height: 1.5; color: #475569; margin-bottom: 20px; }
+    .results-box {
+      background: #FAF8F4;
+      border: 1px solid #E9E6E2;
+      border-radius: 14px;
+      padding: 16px;
+      text-align: left;
+      margin-bottom: 22px;
+    }
+    .results-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #172536;
+      margin-bottom: 12px;
+      text-align: center;
+    }
+    .result-row { margin-bottom: 12px; }
+    .result-row:last-of-type { margin-bottom: 10px; }
+    .result-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 5px;
+      font-size: 13px;
+    }
+    .result-label {
+      font-weight: 500;
+      color: #172536;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .result-row.is-chosen .result-label { font-weight: 700; }
+    .chosen-tag {
+      font-size: 10px;
+      font-weight: 600;
+      color: #009395;
+      background: rgba(0, 179, 181, 0.14);
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+    .result-pct {
+      font-weight: 700;
+      font-size: 13px;
+      color: #172536;
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .bar-track {
+      width: 100%;
+      height: 9px;
+      background: #E9E6E2;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.4s ease;
+    }
+    .total-votes {
+      text-align: center;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: #64748B;
+      padding-top: 6px;
+      border-top: 1px solid #E9E6E2;
+    }
     button {
       background: #B32442;
       color: #FAF8F4;
@@ -280,12 +323,17 @@ app.get('/poll/vote', async (req, res) => {
 <body>
   <div class="card">
     <div class="badge">
-      <svg width="32" height="32" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24">
+      <svg width="28" height="28" fill="none" stroke="currentColor" stroke-width="3" viewBox="0 0 24 24">
         <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"></path>
       </svg>
     </div>
     <h1>¡Voto registrado!</h1>
-    <p>Gracias por participar. Tu respuesta se ha guardado correctamente y ya puedes cerrar esta pestaña para volver a tu correo.</p>
+    <p class="subtitle">Gracias por participar. Así van los resultados en este momento:</p>
+    <div class="results-box">
+      ${question ? `<div class="results-title">${escapeHtml(question)}</div>` : ''}
+      ${resultsRowsHtml}
+      <div class="total-votes">${totalVotesText}</div>
+    </div>
     <button type="button" onclick="window.close()">Cerrar pestaña</button>
   </div>
 </body>
@@ -304,6 +352,13 @@ app.get('/poll/image', async (req, res) => {
   const label = String(req.query.label || `Opción ${optIdx + 1}`).slice(0, 80);
   const color = normalizeHex(req.query.color, '#00B3B5');
   const totalOpts = Math.max(2, Math.min(5, parseInt(req.query.total, 10) || 2));
+
+  // Guardar metadatos en caché por si se pulsa un enlace sin parámetros de etiquetas
+  const meta = pollMetaCache.get(pollId) || { labels: {}, colors: {}, total: totalOpts };
+  meta.labels[optIdx] = label;
+  meta.colors[optIdx] = color;
+  meta.total = Math.max(meta.total || 2, totalOpts);
+  pollMetaCache.set(pollId, meta);
 
   const { counts, total } = await getPollCounts(pollId);
   const optVotes = counts[optIdx] || 0;
